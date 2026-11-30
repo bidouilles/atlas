@@ -3,8 +3,8 @@
 Memory, recall and history, search over Markdown notes and sources, discussions, the work queue, projects and
 multi-repo, and the hooks work whatever programming language a project uses, as does `.proto` indexing (rpc
 call sites are found in any language's files). The code index (`symbol`, item ranges on reads, grep
-annotations) covers Rust, WGSL, `.proto`, Go, TypeScript, JavaScript, C#, Python, Java and Kotlin (through
-scip-go, scip-typescript, scip-dotnet, scip-python and scip-java when they are installed, or a prebuilt
+annotations) covers Rust, WGSL, `.proto`, Go, TypeScript, JavaScript, C#, Python, Java, Kotlin and C++ (through
+scip-go, scip-typescript, scip-dotnet, scip-python, scip-java and scip-clang when they are installed, or a prebuilt
 `index.scip` from CI, WSL or Docker, else an owned scanner), and any language with a SCIP indexer from a
 `.scip` file. Build and test digests recognise `cargo test`, `nextest`, `go test` (plain and `-json`), jest,
 vitest, `dotnet test`, pytest, Maven and Gradle output, and other runners get the generic digest (see
@@ -183,6 +183,47 @@ app:src/lib.rs:8-10	Open for Store
   and in types (with type parameters and receiver types: `fun <T> List<T>.second()`), secondary constructors
   and object expressions' members; string templates (`${...}`, holding strings and running across lines) and
   raw strings are blanked first. Backticked names are not read.
+- **C++** (`.cc`, `.cpp`, `.cxx`, `.c++` and the headers `.h`, `.hh`, `.hpp`, `.hxx`, `.ipp`, `.tpp`; `.c` stays C,
+  which is not indexed) is a row of the same table. A folder with a `compile_commands.json` is a unit and claims
+  its subtree; `build`, `cmake-build-*`, `bazel-*`, `_deps`, `third_party` and `vendor` are skipped, and a
+  database inside one is not read, nor is a symlink to one: the database must be a regular file in the unit's
+  folder (with CMake, `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, then a copy at the root). atlas finds **scip-clang**
+  on `PATH` (it has no Windows build; atlas never installs it: put the binary from its GitHub releases,
+  `sourcegraph/scip-clang`, on `PATH`; it finds the standard headers through the compiler the database names,
+  so a C++ compiler with its headers must be installed, such as `clang` or `g++`) and runs `scip-clang --compdb-path compile_commands.json
+  --index-output-path FILE --supplementary-output-dir DIR` in the unit's folder, every output in atlas's
+  `code/` folder. scip-clang runs the compilers the database names, and the database is the repository's own
+  file, so it runs only where the root allows it: `code.roots[].cpp.trust` is `"off"` by default (C++ is
+  scanned), `"ask"` runs it on a database the user approved since it last changed (`atlas trust cpp ROOT`; a
+  session in the root is asked once per content of an unapproved one, and the agent is told to leave the
+  approval to the user), or `"always"`. `atlas settings add-project` sets `"ask"` on a folder with C++, and a
+  project's repositories get `"ask"`. Whatever the setting, a database is refused when a compiler is a
+  relative path or a file inside the repository, a network or device path (`\\host\share`, `\\?\`, `\\.\`,
+  `//host`: refused before any filesystem call, so atlas connects to no host; the gate covers the database,
+  not source text, so a source `#include "//host/share/x.h"` can still reach the network when clangd on
+  Windows opens it; a `command` entry is split by the host's rules, as clangd and scip-clang split it there
+  (natively built readers, LLVM 15 to 19; a Cygwin-built reader on Windows uses the GNU rules): on Windows LLVM's `TokenizeWindowsCommandLine` (a backslash is literal except in a run before `"`, where 2n
+  backslashes give n and the `"` quotes, 2n+1 give n and a literal `"`; `""` inside quotes is one `"`; `'` is
+  plain), elsewhere clang's own GNU-style parser (a backslash takes the next character literally, inside
+  double quotes too; `'...'` and `"..."` quote); a control character, an unterminated quote, a trailing lone
+  backslash off Windows or an empty word refuses the entry, and the note names which) is named as the compiler, an
+  include or source path or the entry's folder, or an argument is not on atlas's list of what indexing
+  needs (include paths, macros, the language and standard, warnings, optimisation and machine options, `-o`
+  with a relative path below the entry's folder, C and C++ source files; no toolchain or plugin path,
+  wrapper, response file or pass-through to another tool, and no flag that writes a file at a path the
+  database chooses (compile-time writes included): `-gsplit-dwarf`, `-gen-reproducer`, `-MF`, `-MD`, `-MMD`, `-MJ`, `-fmodules-cache-path=`, `-ftime-trace`, profile, coverage,
+  record and dump flags, `--serialize-diagnostics`); the unit's note says why. Without
+  scip-clang the unit goes to **clangd** (on `PATH`, any platform; atlas never installs it) through the language-server driver, which gives definitions, kinds and item ranges but no references, behind the same `cpp.trust` gate: clangd reads the same database, so it starts only on one the root allows (started with `--compile-commands-dir=.`, no `.clangd` config, no background index, and no `--query-driver`, so it starts no compiler; and the flags above that write a file are refused, so the database names no write target. clangd and scip-clang have been exercised only with fakes (a scripted language server and a stand-in script): no real clangd was run against this path, and its own caches or index files, if any, are not checked here). The unit's note names the one that served it: `scip-clang VERSION`, `clangd VERSION (lsp)`, or `scan only: why`. With neither, or until the database is approved, the scanner reads namespaces (the last segment is the
+  container, as in SCIP), classes, structs, unions and enums with their members, aliases and concepts,
+  constructors and destructors (under the type's name), methods (also when defined outside their type,
+  `double Circle::area() const`), fields, free functions and variables, with comments, strings (raw strings
+  with an empty delimiter too) and preprocessor lines blanked first: definitions, kinds, containers and item
+  ranges, no references. Known limits of the scanner: the continuation lines of a multi-line `#define` are
+  read as code, a raw string with a delimiter (`R"x(..)x"`) is not blanked, a method defined out of line
+  under a nested qualification (`void Outer::Inner::f()`) or after a macro gives no definition, and a
+  header's prototype counts as a definition. The scanner adds nothing where scip-clang's index has no row: it does not know which
+  macros are set, so an `#if` branch the build left out stays out. A `compile_commands.json`,
+  `CMakeLists.txt`, `*.cmake`, `meson.build`, Bazel file or `Makefile` change re-indexes the root.
 - **Prebuilt indexes**: a unit may be indexed from a `.scip` file written elsewhere, by CI or by you (from WSL
   or Docker on Windows): an `index.scip` in the unit's folder, or the file `code.roots[].scip` names for it (see
   [[Configuration reference]]). Its document paths are relative to the unit's folder. A unit reads it when it
@@ -304,8 +345,8 @@ annotated again.
 | Discussions, the work queue (`next_id`, the decision queue) | any |
 | Projects and multi-repo, the repository graph | any |
 | Hooks: recall, handoffs, the context cap, routing to handles | any |
-| `symbol`: definitions, references, callers, impl edges | Rust, WGSL, Protocol Buffers, Go (scip-go when found), TypeScript and JavaScript (scip-typescript when found), C# (scip-dotnet when found), Python (scip-python when found, not on Windows), Java (scip-java when found, not on Windows), Dart (scip_dart when found, after `pub get`; not found on Windows, where pub installs a `.bat` launcher); any of them from a prebuilt `index.scip`; else definitions only from the scanner, and always for Kotlin; any language with a SCIP indexer, from a `.scip` file given with `--code-index --scip FILE` (tested with scip-go, scip-typescript, scip-dotnet, scip-python and scip-java output) |
-| Item ranges on Read and shell reads, Grep annotations | Rust, WGSL, Protocol Buffers, Go, TypeScript, JavaScript, C#, Python, Java, Kotlin, Dart; the languages of a `--scip` file until one of their files changes |
+| `symbol`: definitions, references, callers, impl edges | Rust, WGSL, Protocol Buffers, Go (scip-go when found, else definitions from gopls), TypeScript and JavaScript (scip-typescript when found), C# (scip-dotnet when found), Python (scip-python when found, not on Windows; else definitions from basedpyright-langserver or pyright-langserver), Java (scip-java when found, not on Windows), Dart (scip_dart when found, after `pub get`; not found on Windows, where pub installs a `.bat` launcher), C++ (scip-clang when found and the root's `cpp.trust` allows it, not on Windows; else definitions from clangd under the same gate); any of them from a prebuilt `index.scip`; else definitions only from the scanner, and always for Kotlin; any language with a SCIP indexer, from a `.scip` file given with `--code-index --scip FILE` (tested with scip-go, scip-typescript, scip-dotnet, scip-python and scip-java output) |
+| Item ranges on Read and shell reads, Grep annotations | Rust, WGSL, Protocol Buffers, Go, TypeScript, JavaScript, C#, Python, Java, Kotlin, Dart, C++; the languages of a `--scip` file until one of their files changes |
 | rpcs: generated stubs, exact callers and server implementations (`symbol` of an rpc) | Go, TypeScript, JavaScript, C#, Python, Java, Kotlin (stubs and calls through them from a SCIP index; implementations from SCIP impl edges or the scanner's type headers); word call sites in any language's source files where no index resolved the call |
 | References from one code root into another (a package another root defines) | any language whose SCIP indexer names its packages: Go, TypeScript, JavaScript, Python, Java, Dart, Rust; calls into another root's generated gRPC stubs as rpc call sites. Not C# (scip-dotnet writes no package name for a project's own symbols) and not scanner-only roots |
 | Build and test digests with failures by test | `cargo build`, `cargo test`, `cargo nextest`, `go test` (plain, `-v` and `-json`), jest, vitest, `dotnet test`, pytest, Maven (Surefire) and Gradle test output; other build tools and test runners get the generic digest |
@@ -369,3 +410,25 @@ indexer, so it is measured against its grep truth alone: the misses are local fu
 function's body), the members of an object expression opened inside a call (`listOf(object : X() {`) and a
 class nested in classes with backticked names, and the scanner's 362 definitions outside the truth are what the truth does not count
 (properties without a modifier, enum entries, constructors).
+
+### Language servers
+
+Where a unit's SCIP indexer is missing or fails, atlas asks the row's language server, when one is found, for
+each file's definitions (`textDocument/documentSymbol`) at index time, never at query time: Python's
+basedpyright-langserver then pyright-langserver (Node packages; `npm i -g basedpyright`), Go's gopls. The order
+per unit is a prebuilt `index.scip`, the SCIP indexer, the server, the scanner; the scanner fills what the
+server leaves out. A server gives definitions and item ranges, no references. Its answers are cached per file
+in the code dir, so a later full run asks only the files that changed; the edit hook never starts one. One
+server runs at a time, at below-normal priority, at most 8 requests in flight, killed at `code.timeout_s` (a server that stops reading its input, so that a write to it blocks, is killed by a watchdog 5 s later; the version probe is cut at `code.timeout_s` too).
+`code.indexers` names a server by its tool name (`{"pyright-langserver": "C:/tools/pyright"}`, `{"gopls":
+false}`), and `atlas doctor` says, per language, which indexer wins or what was looked for.
+
+| Corpus | Server | Grep truth held by its rows | Filled by the scanner | Missing | Definitions against SCIP's: recall (precision) | Item ends equal to SCIP's |
+|---|---|---|---|---|---|---|
+| pallets/flask at 49943b5 | basedpyright 1.40.2 | 1,579 of 1,622 | 43 | 0 | 94.7% (96.7%) | 100% of 1,524 |
+| pallets/flask at 49943b5 | pyright 1.1.414 | 1,579 of 1,622 | 43 | 0 | 94.7% (96.7%) | 100% of 1,524 |
+| gin-gonic/gin at 0f09c3a | gopls 0.18.1 | 1,553 of 1,553 | 0 | 0 | 99.5% (99.7%) | 100% of 1,512 |
+
+A full index run (provisional, a busy machine): flask with basedpyright 4.4 s cold, 2.9 s with one file
+touched (154 MB peak); with pyright 2.5 s and 2.7 s (135 MB); gin with gopls 16.2 s cold, 5.4 s with one
+file touched (269 MB). The design and the open questions are in `docs/design/langs.md`, section 15.

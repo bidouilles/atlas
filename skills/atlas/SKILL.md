@@ -10,8 +10,7 @@ store across sessions, agents and compactions, beside an index of the project's 
 in it is lost when an agent ends; what an agent did not write down is.
 
 This guide is the habits and the workflow. `reference.md` beside it lists every tool, op, argument, journal
-entry kind, queue command and setting, generated from the same code as the tool schemas and `atlas://help`
-(also `note op=help`). Delegating large work is the `orchestrate` skill. `recall`, `search`, `section` and
+entry kind, queue command and setting, generated from the code (`atlas://help`, also `note op=help`), and atlas's session-start questions (C++ trust). Delegating large work is the `orchestrate` skill. `recall`, `search`, `section` and
 `grep` are loaded from the start; `lookup` (where an identifier is defined) and `symbol` (code definitions,
 references and callers) are deferred like the write tools: load them by a tool search before the first call.
 
@@ -39,8 +38,7 @@ references and callers) are deferred like the write tools: load them by a tool s
    quoted ruling exact; a key stands in for its text.
 
 atlas injects no rules of its own. The user's rules stay in their CLAUDE.md and memory files, which atlas
-indexes and recalls like any other source. For atlas as Claude's memory, setup and checks, see the wiki page
-Reference configuration.
+indexes and recalls. For setup and checks, see the wiki page Reference configuration.
 
 ## Lanes and sub-lanes
 
@@ -70,7 +68,9 @@ lines and `refs` holds record keys. The kinds:
 
 - `brief`: the lane's work order and launch lines.
 - `decision`: what was decided and by whom, in their words where a user ruled.
-- `measurement`: a number with the machine state and the command that made it.
+- `measurement`: a number with the machine state and the command that made it. A number that feeds a goal's
+  gate or aim also goes on its own line, in the form "metric: METRIC VALUE UNIT [arm ARM] @COMMIT quiet|contended"
+  (atlas-goal design section 3); a malformed one is refused.
 - `commit`: a commit, merge or PR, by hash or number.
 - `question`: an open question; `answered` closes one, with `answers:<key>` in `refs`.
 - `next`: a step owed. A checkpoint lists the `next` entries no `commit` has followed.

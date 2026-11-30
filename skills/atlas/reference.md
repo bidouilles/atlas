@@ -60,6 +60,7 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `code.indexers`
 - `code.roots`
 - `code.roots[].build_scripts`
+- `code.roots[].cpp`
 - `code.roots[].exclude`
 - `code.roots[].name`
 - `code.roots[].root`
@@ -179,8 +180,14 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `orchestrate.judge.classifier.weights`
 - `orchestrate.judge.classifier.weights_sha256`
 - `orchestrate.judge.enabled`
+- `orchestrate.judge.explore_every`
 - `orchestrate.judge.log`
 - `orchestrate.judge.mode`
+- `orchestrate.judge.require_brief`
+- `orchestrate.judge.require_header`
+- `orchestrate.judge.speculative`
+- `orchestrate.judge.speculative.enabled`
+- `orchestrate.judge.speculative.pick`
 - `orchestrate.kinds`
 - `orchestrate.kinds.brief-writer`
 - `orchestrate.kinds.brief-writer.models[].handoff`
@@ -242,8 +249,13 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `pr_events.lane`
 - `pr_events.port`
 - `pr_events.repos`
+- `profiles`
+- `profiles.by_client`
 - `project_tracking`
 - `project_tracking.atlassian`
+- `project_tracking.atlassian.writes.confluence`
+- `project_tracking.atlassian.writes.jira`
+- `project_tracking.atlassian.writes.journal_lane`
 - `projects`
 - `projects[].code`
 - `projects[].db`
@@ -330,9 +342,16 @@ Every key of `atlas.json` (and of a project file); the wiki page Configuration-r
 - `worktrees.quiet_minutes`
 - `worktrees.target_dirs`
 
+## atlas's questions and the user's configuration
+
+- **Ask a session-start question first.** A line from atlas at session start (a project or vault to add, a setting offered, orchestrated mode, a C++ database to approve) is asked in one line at the start of the first reply, then the task is done. Run the command the line names only on the user's answer.
+- **The configuration is the user's.** Never edit `atlas.json` or a project file by hand to add a root, raise a root's C++ trust, or work around a refusal or a "scan only" note. A project's repositories are its code roots already. Say what is missing, and let the user decide.
+- **C++ is approved by the user.** scip-clang runs (and clangd reads) the compilers `compile_commands.json` names, so `atlas trust cpp ROOT` is the user's command: when atlas's line asks, tell them, with ROOT the code root's name the line gives (not a folder); never run it. Without that line there is nothing to approve. The database must be a regular file in the unit's folder (a symlink, or one only in a build folder, is not read). Until it is approved, and again after it changes, C++ is only scanned: definitions without references.
+- **A running server keeps its configuration.** After a change, the hooks read the new one at once; the MCP server reads it, and picks its project, only when the client reconnects (`/mcp` in Claude Code, `/reload` in OpenCode, whose background service keeps the server when the terminal closes).
+
 ## atlas tools
 
-Answers are plain text; `format: "json"` gives JSON. A repeated read answers `unchanged since ... #N`, or only the lines that changed: per agent with the hooks on, per server without them (the earlier call may be another agent's); `fresh: true` gives the whole answer. `read_note` takes `lines` (`A-B`) or `budget_tokens`, on a vault or a source. Each op runs the full tool named after it, and every argument of that tool is accepted (the listed schemas name the common ones). The full tool names also work as tool names, for one release.
+Answers are plain text; `format: "json"` gives JSON. A repeated read answers `unchanged since ... #N`, or only the lines that changed: per agent with the hooks on, per conversation (a Codex session) or per process (Claude Code) without them, and never for a client that sends no such key; `fresh: true` gives the whole answer. `read_note` takes `lines` (`A-B`) or `budget_tokens`, on a vault or a source. Each op runs the full tool named after it, and every argument of that tool is accepted (the listed schemas name the common ones). The full tool names also work as tool names, for one release.
 
 ### Listed tools
 
@@ -348,12 +367,15 @@ Answers are plain text; `format: "json"` gives JSON. A repeated read answers `un
   - op `sweep` runs `question_sweep`
   - op `deferred` runs `deferred_questions`
   - `key` `h:ID` (a digest's handle) reads that stored output: its first page, or one of `lines` (A-B), `item`, `failures`, `grep` (with `context`), `head`, `tail`, `page`, `digest`; a hint line `recall h:ID lines=A-B` is those arguments, and they may also follow the id in `key`; `key` `h:` lists the newest
+  - `key` `memory:SLUG` (or `memory:SLUG.md`) reads the memory record `SLUG`
 - `remember`: Store a memory, rule or decision; revising needs expected_sha; old: supersede.
   - with `old` runs `supersede`
 - `journal`: Append a lane journal entry: lane, entry, text. Review meta: role:, pr:, head:, verdict:.
   - entry `queued` files planned work, as `atlas queue plan` does: the text's first line is the title, the rest its scope; `meta` lines `kind:`, `priority:`, `uses:`, `after:` (queue keys or free text) and `order:` are checked, other lines kept
   - entry `review` files a review for the merge gate (`orchestrate.reviews`): `meta` lines `role:`, `pr:`, `head:` (the sha read), `verdict:` (pass, merge, merge with follow-ups, request changes) and `report:`
   - `amend: KEY` with `expected_sha` (the head's sha) rewrites that entry's title and body as a new version; its lane, entry, meta lines and refs stay (pass the same `lane` and `entry`, no `meta` or `refs`)
+  - a `note` or `commit` whose first line is `queue: KEY done` (more words may follow, but `queue: KEY done when X`, or with once, after, if, until or unless, is a condition and closes nothing), or any entry with ref `closes:KEY`, closes queued KEY: the queue and the resume card stop offering it
+  - a hold: an entry with `meta` lines `held: A, B` (what waits) and `until: TEXT`; once a later entry's key is TEXT or its first line names TEXT whole, as words (any case; a one-word TEXT only from the hold's own lane), the resume card lists it as owed now, until an entry with ref `closes:` the hold's key
 - `handoff`: Write a lane handoff (allowed past the context cap).
 - `note`: Vault notes, read only. op read: the whole note; section is cheaper for one heading. op help: every op and argument.
   - op `read` runs `read_note`
@@ -367,6 +389,7 @@ Answers are plain text; `format: "json"` gives JSON. A repeated read answers `un
   - op `vaults` runs `list_vaults`
   - op `sources` runs `list_sources`
   - op `judge` runs `judge_task`
+  - op `goal` runs `goal`
 - `edit`: Write vault notes; never deletes.
   - op `create` runs `create_note`
   - op `append` runs `append_to_note`
@@ -390,6 +413,7 @@ Answers are plain text; `format: "json"` gives JSON. A repeated read answers `un
   - op `conclude` runs `conclude_discussion`
   - op `unresolved` runs `mark_unresolved`
   - op `decide` runs `record_decision`
+- `track_write`: Jira or Confluence write; dry-run unless apply. Arguments: note op=help.
 - `miss`: Misses: report what atlas did not return, list them, resolve one.
   - op `report` runs `report_miss`
   - op `list` runs `misses`
@@ -452,7 +476,7 @@ Where an identifier is defined and mentioned, across every vault and source.
 
 #### symbol
 
-Code symbol (Rust, WGSL, Protobuf, Go, TS/JS, C#, Python, Java; Kotlin and other files definitions only): definitions, references with their caller, impls.
+Code symbol (Rust, WGSL, Protobuf, Go, TS/JS, C#, Python, Java, Dart; Kotlin and other files definitions only): definitions, references with their caller, impls.
 
 - `name` string, required: Name or Type::name.
 - `limit` integer: References, default 10.
@@ -481,12 +505,37 @@ Vaults and sources: root, files, sections.
 
 #### judge_task
 
-The task judge's model and effort pick for an agent launch prompt, as a Judge line to paste (orchestrate.judge.cells).
+The task judge's model and effort pick for an agent launch prompt, scored from the brief file it names, as a Judge line to paste (orchestrate.judge).
 
 - `prompt` string, required: The launch prompt.
 - `kind` string (reviewer, builder, research, other)
 - `subagent_type` string
-- `description` string: The launch's description.
+- `isolation` string: The launch's isolation, e.g. worktree (a worktree agent is a builder).
+- `description` string: The launch's description (accepted, not read: a description is never read as a kind).
+
+#### track_write
+
+Project tracking write: a Jira comment, transition or field edit, or a Confluence page update. Shows the request and sends nothing unless apply is true; refused unless project_tracking.atlassian.writes allows the verb for that project or space; answers one line. (writes)
+
+- `verb` string (comment, transition, edit, page_update), required
+- `target` string, required: Issue key, or page id.
+- `apply` boolean: Send it; without, a dry-run.
+- `body` string: A comment's text, or a page's new content.
+- `body_file` string: A file holding the body (not with body).
+- `again` boolean: Send a comment although the same went within ten minutes.
+- `to` string: A transition: status or transition name, or id.
+- `assignee` string: me, none, an account id, or a name to look up.
+- `labels_add` string: Comma list.
+- `labels_remove` string: Comma list.
+- `sprint` string: A numeric sprint id, or none.
+- `section` string: A page heading whose section is replaced (or extended with append).
+- `append` boolean: Add the body at the end of the page or section.
+- `title` string: A page's new title.
+- `expect_version` integer: Refuse unless the page is at this version.
+- `message` string: The page version's message.
+- `lane` string: The journal lane.
+- `reason` string, required: Why (12+ characters, not a placeholder); logged.
+- `discussion` string: Thread this comes from (vault:D-004).
 
 #### report_miss
 
@@ -845,6 +894,19 @@ Write a lane handoff (allowed past the context cap). A fresh agent starts from r
 - `title` string: One line; default the text's first line.
 - `text` string, required
 - `refs` array: prior:<key>, commit:<hash>, rule:<key>.
+
+#### goal
+
+The project's goal record goal:<slug> (one active). action show (default): version, state, text, amendments, spec, each gate and aim evaluated from measurement metric lines; set: a new goal (slug, lane, text verbatim, spec optional); amend: a new version (expected_sha; text an AMENDED paragraph, spec, or both); pause, resume, drop; done is refused until the met check lands. A spec write also journals a goal entry. (writes)
+
+- `action` string (show, set, amend, pause, resume, done, drop)
+- `slug` string: The goal's slug: goal:<slug>. show without it: the active goal.
+- `lane` string: With set: the lane that carries the goal's journal.
+- `text` string: With set: the goal verbatim. With amend: one paragraph `AMENDED <date> (<who>): <text>`, verbatim.
+- `spec` string: gate, aim, report, lane, step, cadence and stall lines (docs/design/atlas-goal.md section 3), stored verbatim; atlas derives none from the text.
+- `expected_sha` string: With amend: the head's sha (show prints it).
+- `reason` string: Why; logged. Default: the action.
+- `discussion` string: Thread this comes from (vault:D-004).
 
 #### journal_status
 

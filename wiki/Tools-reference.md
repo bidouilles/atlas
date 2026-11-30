@@ -1,8 +1,10 @@
-## Fourteen listed tools, every full tool behind them
+## Fifteen listed tools, every full tool behind them
 
-`tools/list` names 14 tools (about 1,510 tokens; it was 47 tools and 5,930 tokens). `lookup`, `search`,
-`section`, `grep`, `symbol`, `recall`, `remember`, `journal`, `handoff` and `hook` keep their names; the rest
-of the surface sits behind four tools with an `op` argument:
+`tools/list` names 15 tools (about 1,625 tokens; it was 47 tools and 5,930 tokens). `lookup`, `search`,
+`section`, `grep`, `symbol`, `recall`, `remember`, `journal`, `handoff`, `track_write` and `hook` keep their names;
+the rest of the surface sits behind four tools with an `op` argument. `track_write` (project tracking writes to Jira
+and Confluence, dry-run unless `apply` is true: [[Project tracking]]) is a tool of its own rather than a `note` op,
+so `note` stays read only (ruling journal:ATLAS-TRACKERS:0062):
 
 | Listed tool | `op` | Runs |
 |---|---|---|
@@ -187,7 +189,7 @@ from 5 transcripts it gives the ledger ratio alone and says why. The rules are i
 | `list_notes` | | notes under a folder, optional glob (`*` `?` `**`; without `/` it matches the file name) |
 | `read_note` | | a `vault:path sha256=... bytes=N` line, then the note as written; JSON: `content`, `sha256`, size, parsed frontmatter |
 | `search` | | `substring` (default), `regex`, or `fts` (SQLite FTS5, ranked) over vault notes only (an empty answer says so when sources are configured; `sections` or `grep` reach sources), returning vault, path, line, snippet; or `sections`: ranked FTS5 over the sections of every vault and source, returning whole sections with heading path and line range, plus `freshness`; `semantic` ranks the same sections by meaning, `hybrid` fuses both rankings (see the Semantic search page) |
-| `symbol` | | a name (or `Type::name`) in Rust, WGSL, Protocol Buffers, Go, TypeScript, JavaScript, C#, Python or Java (Kotlin and unindexed files: definitions only; see [[Code index]] for when each needs its SCIP indexer): its definitions, then references with the function each sits in (the caller), then impl edges, each `root:path:line` with a snippet (see the Code index page) |
+| `symbol` | | a name (or `Type::name`) in Rust, WGSL, Protocol Buffers, Go, TypeScript, JavaScript, C#, Python, Java or C++ (Kotlin and unindexed files: definitions only; see [[Code index]] for when each needs its SCIP indexer): its definitions, then references with the function each sits in (the caller), then impl edges, each `root:path:line` with a snippet (see the Code index page) |
 | `find_by_frontmatter` | | `key = value` (list values match any item, `prefix` for `queued` vs `queued 139`) |
 | `backlinks` / `outlinks` | | across all vaults: wikilinks, embeds, Markdown links, `obsidian://` links, each resolved |
 | `broken_links` | | links whose target note is missing, cross-vault included (attachments not checked) |

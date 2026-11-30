@@ -189,12 +189,32 @@ const TOOLS: &[ToolDef] = &[
     ToolDef { name: "list_sources", description: "Vaults and sources: root, files, sections.", read_only: true, schema: || obj(with_fmt(json!({})), &[]) },
     ToolDef {
         name: "judge_task",
-        description: "The task judge's model and effort pick for an agent launch prompt, as a Judge line to paste (orchestrate.judge.cells).",
+        description: "The task judge's model and effort pick for an agent launch prompt, scored from the brief file it names, as a Judge line to paste (orchestrate.judge).",
         read_only: true,
         schema: || {
             obj(
-                json!({"prompt": s("The launch prompt."), "kind": e(&crate::taskjudge::KINDS), "subagent_type": s(""), "description": s("The launch's description.")}),
+                json!({"prompt": s("The launch prompt."), "kind": e(&crate::taskjudge::KINDS), "subagent_type": s(""), "isolation": s("The launch's isolation, e.g. worktree (a worktree agent is a builder)."), "description": s("The launch's description (accepted, not read: a description is never read as a kind).")}),
                 &["prompt"],
+            )
+        },
+    },
+    ToolDef {
+        name: "track_write",
+        description: "Project tracking write: a Jira comment, transition or field edit, or a Confluence page update. Shows the request and sends nothing unless apply is true; refused unless project_tracking.atlassian.writes allows the verb for that project or space; answers one line.",
+        read_only: false,
+        schema: || {
+            obj(
+                json!({
+                    "verb": e(&["comment", "transition", "edit", "page_update"]), "target": s("Issue key, or page id."),
+                    "apply": b("Send it; without, a dry-run."), "body": s("A comment's text, or a page's new content."),
+                    "body_file": s("A file holding the body (not with body)."), "again": b("Send a comment although the same went within ten minutes."),
+                    "to": s("A transition: status or transition name, or id."), "assignee": s("me, none, an account id, or a name to look up."),
+                    "labels_add": s("Comma list."), "labels_remove": s("Comma list."), "sprint": s("A numeric sprint id, or none."),
+                    "section": s("A page heading whose section is replaced (or extended with append)."), "append": b("Add the body at the end of the page or section."),
+                    "title": s("A page's new title."), "expect_version": n("Refuse unless the page is at this version."),
+                    "message": s("The page version's message."), "lane": s("The journal lane.")
+                }),
+                &["verb", "target"],
             )
         },
     },
@@ -481,6 +501,25 @@ const TOOLS: &[ToolDef] = &[
         schema: || obj(json!({"lane": s(""), "title": s("One line; default the text's first line."), "text": s(""), "refs": strs("prior:<key>, commit:<hash>, rule:<key>.")}), &["lane", "text"]),
     },
     ToolDef {
+        name: "goal",
+        description: "The project's goal record goal:<slug> (one active). action show (default): version, state, text, amendments, spec, each gate and aim evaluated from measurement metric lines; set: a new goal (slug, lane, text verbatim, spec optional); amend: a new version (expected_sha; text an AMENDED paragraph, spec, or both); pause, resume, drop; done is refused until the met check lands. A spec write also journals a goal entry.",
+        read_only: false,
+        schema: || {
+            obj(
+                json!({
+                    "action": e(&["show", "set", "amend", "pause", "resume", "done", "drop"]),
+                    "slug": s("The goal's slug: goal:<slug>. show without it: the active goal."),
+                    "lane": s("With set: the lane that carries the goal's journal."),
+                    "text": s("With set: the goal verbatim. With amend: one paragraph `AMENDED <date> (<who>): <text>`, verbatim."),
+                    "spec": s("gate, aim, report, lane, step, cadence and stall lines (docs/design/atlas-goal.md section 3), stored verbatim; atlas derives none from the text."),
+                    "expected_sha": s("With amend: the head's sha (show prints it)."),
+                    "reason": s("Why; logged. Default: the action.")
+                }),
+                &[],
+            )
+        },
+    },
+    ToolDef {
         name: "journal_status",
         description: "Active lanes (an open question, a queued entry or a record in the last 14 days): entries, last entry, last commit, open questions, handoffs; then +N idle lanes. all lists every lane.",
         read_only: true,
@@ -635,7 +674,7 @@ const DISCUSSION_DESC: &str = "Thread this comes from (vault:D-004).";
 
 /// Write tools whose post body serves as the audit reason, so they take no
 /// `reason` argument.
-const SELF_REASONED: &[&str] = &["open_discussion", "post", "journal", "handoff", "hook"];
+const SELF_REASONED: &[&str] = &["open_discussion", "post", "journal", "handoff", "hook", "goal"];
 /// Write tools that act on a thread, so the thread is their `discussion`.
 const THREAD_WRITES: &[&str] = &["open_discussion", "post", "conclude_discussion", "mark_unresolved", "record_decision", "remember", "supersede", "journal", "handoff"];
 
@@ -682,7 +721,22 @@ fn listed(t: &ToolDef, schema: Value) -> Value {
 /// each time a client loads the tools. A few tools with an `op` argument
 /// (see [`surface`]); the full tools behind them stay callable by name.
 pub fn tool_list() -> Vec<Value> {
-    surface::LISTED.iter().map(|t| listed(t, (t.schema)())).collect()
+    tool_list_for(crate::profile::Profile::Full)
+}
+
+/// The tool list a profile serves: full's is [`tool_list`]; pull's leaves
+/// out `hook`, steers with three descriptions and takes `journal` without a
+/// lane (see [`surface::pull_description`]).
+pub fn tool_list_for(profile: crate::profile::Profile) -> Vec<Value> {
+    let full = profile == crate::profile::Profile::Full;
+    surface::LISTED
+        .iter()
+        .filter(|t| !(profile.hides_hook() && t.name == "hook"))
+        .map(|t| match surface::pull_description(t.name).filter(|_| !full) {
+            None => listed(t, (t.schema)()),
+            Some(d) => listed(&ToolDef { description: d, ..*t }, surface::pull_schema(t)),
+        })
+        .collect()
 }
 
 /// Every full tool with its whole schema, every argument described: what
@@ -696,7 +750,8 @@ pub fn full_tool_list() -> Vec<Value> {
 impl Server {
     /// `judge_task`: the pick for a launch prompt from the configured cells.
     fn judge_task(&mut self, a: &Map) -> Result<Value> {
-        let s = self.memory.as_ref().map(|m| m.settings.orchestrate.judge.clone()).unwrap_or_default();
+        let s_orch = self.memory.as_ref().map(|m| m.settings.orchestrate.clone()).unwrap_or_default();
+        let s = s_orch.judge.clone();
         let path = s.cells.ok_or_else(|| Error::NotFound("the task judge has no cells file (orchestrate.judge.cells)".into()))?;
         let cells = crate::taskjudge::Cells::load(&path)?;
         let prompt = arg_str(a, "prompt")?;
@@ -706,15 +761,34 @@ impl Server {
                 .copied()
                 .find(|x| *x == k)
                 .ok_or_else(|| Error::InvalidArgument(format!("kind {k:?}; use {}", crate::taskjudge::KINDS.join(", "))))?,
-            None => crate::taskjudge::launch_kind(prompt, opt_str(a, "subagent_type")?.unwrap_or(""), opt_str(a, "description")?.unwrap_or("")),
+            // The hook's own kind function, so both report one pick.
+            None => crate::judge_enforce::kind_of(
+                &s_orch,
+                prompt,
+                opt_str(a, "subagent_type")?.unwrap_or(""),
+                opt_str(a, "isolation")?.unwrap_or(""),
+            ),
+        };
+        // A prompt that names a brief file is judged on that file: a missing
+        // file is an error, not a fallback to the pointer (TASK-JUDGE 0268).
+        // With neither the classifier nor the speculative rule on, nothing
+        // reads the brief, so a read error is not an error (S5).
+        let brief = match crate::taskjudge::read_brief_for(prompt, kind) {
+            Err(_) if !s.classifier.enabled && s.speculative.is_none() => None,
+            r => r.map_err(|e| Error::NotFound(format!("the task judge cannot read the named {e}")))?,
         };
         let p = crate::taskjudge::judge(&cells, prompt, kind);
+        let rule_a = json!({"line": crate::taskjudge::line(&p), "scope": p.scope, "unknowns": p.unknowns, "model": p.model, "effort": p.effort, "split": p.split, "source": p.source});
         let mut out = json!({
             "line": crate::taskjudge::line(&p), "kind": kind, "scope": p.scope, "unknowns": p.unknowns,
             "model": p.model, "effort": p.effort, "split": p.split, "source": p.source,
         });
-        // The work classifier, when on: its score and pick ride along; off,
-        // the answer is unchanged.
+        if let (Some(b), Some(o)) = (&brief, out.as_object_mut()) {
+            o.insert("brief".into(), json!(b.path.display().to_string().replace('\\', "/")));
+        }
+        // The work classifier, when on: its pick is the answer and rule A the
+        // labelled fallback; when it cannot score, the answer says why
+        // (never silent). Off, the answer is rule A's alone.
         if s.classifier.enabled {
             // The launch hook's scoring (same function, same cache): the
             // encoder loads only on a cache miss.
@@ -722,13 +796,60 @@ impl Server {
             let cache = store.as_deref().and_then(crate::taskjudge::score_cache);
             let mut scratch = crate::embed::bert::Scratch::default();
             let c = crate::taskjudge::classify_with(&s.classifier, prompt, kind, cache.as_deref(), &mut |text| {
-                let m = crate::embed::Model::load(model_path.as_deref()?).ok()?;
-                (m.id == crate::taskjudge::CLASSIFIER_MODEL && m.dim == crate::taskjudge::CLASSIFIER_DIM)
-                    .then(|| crate::taskjudge::input_vector(&m, text, &mut scratch))
+                crate::taskjudge::embed_file(model_path.as_deref(), text, &mut scratch)
             });
-            if let (Some(c), Some(o)) = (c, out.as_object_mut()) {
-                let line = crate::taskjudge::class_line(&c);
-                o.insert("classifier".into(), json!({"line": line, "score": c.score, "source": c.source, "model": c.model, "effort": c.effort}));
+            let mut fresh = Map::new();
+            let o = out.as_object_mut().unwrap_or(&mut fresh);
+            match c {
+                Ok(Some(c)) => {
+                    o.insert(
+                        "classifier".into(),
+                        json!({"line": crate::taskjudge::class_line(&c), "score": c.score, "source": c.source, "model": c.model, "effort": c.effort}),
+                    );
+                    o.insert("line".into(), json!(crate::taskjudge::judge_line(&c)));
+                    o.insert("model".into(), json!(c.model));
+                    o.insert("effort".into(), json!(c.effort));
+                    o.insert("score".into(), json!(c.score));
+                    o.insert("source".into(), json!(format!("classifier ({})", c.source)));
+                    for k in ["scope", "unknowns", "split"] {
+                        o.remove(k);
+                    }
+                    o.insert("fallback".into(), rule_a);
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    o.insert("line".into(), json!(crate::taskjudge::unavailable_line(&why, &p)));
+                    o.insert("source".into(), json!("rule A (fallback: classifier unavailable)"));
+                    o.insert("classifier".into(), json!({"unavailable": why}));
+                }
+            }
+        }
+        // The speculative rule, when configured: a builder brief that names
+        // no acceptance tests goes to its pick; a specified build never does.
+        if let (Some((m, e)), Some(b), "builder") = (&s.speculative, &brief, kind) {
+            if b.header.speculative() {
+                if let Some(o) = out.as_object_mut() {
+                    let was = format!("{}/{}", o["model"].as_str().unwrap_or(""), o["effort"].as_str().unwrap_or(""));
+                    o.insert(
+                        "line".into(),
+                        json!(format!(
+                            "Judge: speculative (Acceptance: none named) -> {m}, {e} (atlas speculative rule; the pick was {was})."
+                        )),
+                    );
+                    o.insert("model".into(), json!(m));
+                    o.insert("effort".into(), json!(e));
+                    o.insert("speculative".into(), json!(true));
+                }
+            }
+        }
+        // A pick that is Brandon's call (fable/max, any xhigh/max effort) is
+        // suggested, never launched without him (TASK-JUDGE 0306).
+        if let Some(o) = out.as_object_mut() {
+            let picked = (o["model"].as_str().unwrap_or("").to_string(), o["effort"].as_str().unwrap_or("").to_string());
+            if let Some(suffix) = crate::judge_enforce::suggest_suffix(&picked) {
+                let line = format!("{}{suffix}", o["line"].as_str().unwrap_or(""));
+                o.insert("line".into(), json!(line));
+                o.insert("needs_brandon".into(), json!(true));
             }
         }
         Ok(out)
@@ -743,6 +864,23 @@ fn all_tools() -> impl Iterator<Item = &'static ToolDef> {
 /// rescan the vaults).
 fn is_package_tool(name: &str) -> bool {
     lean_tools::TOOLS.iter().chain(intake_tools::TOOLS).any(|t| t.name == name)
+}
+
+impl Server {
+    /// `track_write` (a listed tool of its own, ruling journal:ATLAS-TRACKERS:0062): the function behind `atlas track
+    /// comment|transition|edit|page-update`, dry-run unless `apply` is true.
+    fn track_write(&mut self, a: &Map) -> Result<Value> {
+        let m = self.memory.as_ref().ok_or_else(|| Error::NotFound("project tracking needs the memory settings".into()))?;
+        let s = m.settings.trackers.as_ref().ok_or_else(|| Error::NotFound("no project_tracking.atlassian in the configuration".into()))?;
+        let env = |n: &str| std::env::var(n).ok();
+        let ctx = crate::trackers::Ctx { settings: Some(s), db: &m.settings.index_db, lean: m.settings.lean.as_ref(), store: &m.settings.store, env: &env };
+        let r = crate::trackers::write::run_map(&ctx, s, a).map_err(Error::InvalidArgument)?;
+        if r.code == 0 {
+            Ok(Value::String(r.text))
+        } else {
+            Err(Error::InvalidArgument(r.text))
+        }
+    }
 }
 
 fn arg_str<'a>(a: &'a Map, k: &str) -> Result<&'a str> {
@@ -976,6 +1114,24 @@ pub struct Server {
     /// The caller of the call being answered (see [`Server::answer_call`]),
     /// None outside it or when the hooks did not announce the call.
     writer: Option<String>,
+    /// The profile served, and what chose it (see [`crate::profile`]).
+    /// Full for a server made with [`Server::new`] until
+    /// [`Server::set_profiles`].
+    profile: crate::profile::Choice,
+    /// Picks the profile at `initialize`; None keeps `profile` as it is.
+    selector: Option<crate::profile::Selector>,
+    /// Whether the client runs one process per conversation, so that the
+    /// process is the conversation key with no hook (rule 3). True for a
+    /// server made with [`Server::new`].
+    per_process: bool,
+    /// The conversation keys that have had the pull card.
+    carded: std::collections::HashSet<String>,
+    /// The conversation of the call being answered ([`Server::answer_with`]).
+    conversation: crate::profile::Conversation,
+    /// Whether `hook` is hidden, for the thread that reads hook calls ahead.
+    hook_hidden: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The server's own log, for the profile line.
+    serve_log: Option<crate::serve_log::Log>,
 }
 
 /// Semantic search state: the model and vectors, loaded on first use.
@@ -1022,7 +1178,87 @@ pub struct CodeState {
 impl Server {
     /// Wraps a store.
     pub fn new(store: Store) -> Server {
-        Server { store, client: "unknown".to_string(), reason: String::new(), discussion: String::new(), ledger: None, code: None, semantic: None, memory: None, dedup: dedup::Dedup::default(), hook_tool_use: false, symbol_coverage_shown: false, style_shown: Default::default(), writer: None }
+        Server { store, client: "unknown".to_string(), reason: String::new(), discussion: String::new(), ledger: None, code: None, semantic: None, memory: None, dedup: dedup::Dedup::default(), hook_tool_use: false, symbol_coverage_shown: false, style_shown: Default::default(), writer: None,
+            profile: crate::profile::Choice { profile: crate::profile::Profile::Full, from: crate::profile::Source::Default },
+            selector: None,
+            per_process: true,
+            carded: Default::default(),
+            conversation: crate::profile::Conversation::None,
+            hook_hidden: Default::default(),
+            serve_log: None,
+        }
+    }
+
+    /// Serves a client whose profile `selector` picks: until `initialize`
+    /// names the client, the flag's or env's profile, else pull, and no
+    /// conversation key without a hook.
+    pub fn set_profiles(&mut self, selector: crate::profile::Selector) {
+        self.set_choice(selector.at_start());
+        self.selector = Some(selector);
+        self.per_process = false;
+    }
+
+    /// Pins the profile and whether the process is the conversation (the
+    /// memory eval: full, compared per process, whatever its client name).
+    pub fn pin_profile(&mut self, profile: crate::profile::Profile, per_process: bool) {
+        self.selector = None;
+        self.set_choice(crate::profile::Choice { profile, from: crate::profile::Source::Flag });
+        self.per_process = per_process;
+    }
+
+    /// The server's own log: the profile `initialize` picks is written there.
+    pub fn set_serve_log(&mut self, log: crate::serve_log::Log) {
+        self.serve_log = Some(log);
+    }
+
+    fn set_choice(&mut self, c: crate::profile::Choice) {
+        self.profile = c;
+        self.hook_hidden.store(c.profile.hides_hook(), std::sync::atomic::Ordering::Release);
+        if let Some(l) = &self.serve_log {
+            l.profile(c);
+        }
+    }
+
+    /// `initialize` arrived, naming `client` (or no name): the client is
+    /// recorded, and with a selector set the profile is picked for it and
+    /// told on stderr and the serve log.
+    pub fn initialized(&mut self, client: Option<&str>) {
+        if let Some(name) = client {
+            self.set_client(name);
+        }
+        let Some(sel) = &self.selector else { return };
+        let choice = sel.for_client(client);
+        self.per_process = client.is_some_and(crate::profile::one_process_per_conversation);
+        eprintln!("atlas: {choice} for client {:?}", self.client);
+        self.set_choice(choice);
+    }
+
+    /// The profile served and what chose it.
+    pub fn profile(&self) -> crate::profile::Choice {
+        self.profile
+    }
+
+    /// The `tools/list` tools of the profile served.
+    pub fn tool_list(&self) -> Vec<Value> {
+        tool_list_for(self.profile.profile)
+    }
+
+    /// The `initialize` instructions of the profile served (see
+    /// [`crate::profile::instructions`]).
+    pub fn profile_instructions(&self) -> String {
+        crate::profile::instructions(self.profile.profile, self.instructions())
+    }
+
+    /// Whether `hook` is hidden now, for a thread that routes hook calls
+    /// before they reach [`Server::answer_with`].
+    pub fn hook_hidden(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.hook_hidden.clone()
+    }
+
+    /// The conversation key of the call being answered (rule 4's
+    /// [`crate::profile::Conversation::None`] outside one).
+    pub fn conversation(&self) -> &crate::profile::Conversation {
+        &self.conversation
     }
 
     fn actor(&self) -> Actor {
@@ -1129,17 +1365,39 @@ impl Server {
     ///
     /// As [`Server::call`].
     pub fn answer_call(&mut self, name: &str, args: &Value, use_id: Option<&str>) -> Result<Answer> {
+        self.answer_with(name, args, use_id, None)
+    }
+
+    /// [`Server::answer_call`] for a call whose `_meta` names a session
+    /// (`meta_session`, see [`crate::profile::meta_session`]): its
+    /// conversation key when no hook names one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::call`]; in a profile that hides `hook`, a model's call of
+    /// it (`use_id` set) is refused and runs nothing.
+    pub fn answer_with(&mut self, name: &str, args: &Value, use_id: Option<&str>, meta_session: Option<&str>) -> Result<Answer> {
+        let model_call = use_id.is_some_and(|u| !u.is_empty());
+        if name == "hook" && model_call && self.profile.profile.hides_hook() {
+            return Err(Error::InvalidArgument("hook is not a model tool".into()));
+        }
         // The hook names the agent behind the next call (see [`dedup`]).
         if name == "hook" {
             self.dedup.hook(args);
         }
-        let caller = if name == "hook" { None } else { self.dedup.caller(name, args, use_id) };
+        let conversation = if name == "hook" {
+            crate::profile::Conversation::None
+        } else {
+            crate::profile::Conversation::decide(self.dedup.caller(name, args, use_id), meta_session, self.per_process)
+        };
+        let caller = conversation.scope();
+        self.conversation = conversation;
         // A model's call of the `hook` tool is marked as one (see
         // [`crate::hooks::HookEvent::tool_use`]); not as an argument, which
         // the tool's schema refuses.
-        self.hook_tool_use = use_id.is_some_and(|u| !u.is_empty());
+        self.hook_tool_use = model_call;
         // `fresh` is taken by every tool: the whole answer, never a reference.
-        let (fresh, args) = match args.as_object().filter(|m| m.contains_key("fresh")) {
+        let (fresh, mut args) = match args.as_object().filter(|m| m.contains_key("fresh")) {
             Some(m) => {
                 let fresh = matches!(m.get("fresh"), Some(Value::Bool(true)));
                 let mut m = m.clone();
@@ -1148,6 +1406,12 @@ impl Server {
             }
             None => (false, args.clone()),
         };
+        // Pull's `journal` takes no lane: it files to the client's inbox.
+        if name == "journal" && self.profile.profile == crate::profile::Profile::Pull {
+            if let Some(m) = args.as_object_mut().filter(|m| m.get("lane").is_none_or(Value::is_null)) {
+                m.insert("lane".into(), Value::String(crate::profile::inbox_lane(&self.client)));
+            }
+        }
         // A listed tool's op runs its full tool, and the ledger counts it
         // under that name (its counterfactual is the full tool's).
         let Some((routed, routed_args)) = surface::route(name, &args)? else {
@@ -1175,6 +1439,7 @@ impl Server {
         // (`HookAnswer::to_json`).
         if name != "hook" {
             answer = outgoing(read_only, args, answer);
+            answer = self.with_card(name, args, answer);
         }
         // A hook answer is logged once, by the hook itself: its
         // `hook:<event>` row, with the keys it injected. A bare `hook` row
@@ -1187,6 +1452,38 @@ impl Server {
             l.record(crate::tokens::Record { tool: name.to_string(), returned, probe: probe_of(name, args) });
         }
         Ok(answer)
+    }
+
+    /// The pull card on a conversation's first call (HOOKLESS_DESIGN 2.2):
+    /// prepended once per conversation key, never to the no-arg `recall`
+    /// that is the card; with no key (rule 4), every answer instead ends with
+    /// [`crate::profile::POINTER`]. Full sends neither.
+    fn with_card(&mut self, routed: &str, args: &Value, answer: Answer) -> Answer {
+        if !self.profile.profile.sends_card() {
+            return answer;
+        }
+        let is_card = routed == "recall" && memory_tools::card_call(args);
+        // A JSON answer stays JSON: neither the card nor the pointer.
+        let Answer::Text(text) = answer else { return answer };
+        let Some(scope) = self.conversation.scope() else {
+            if is_card {
+                return Answer::Text(text);
+            }
+            let mut t = text;
+            if !t.is_empty() && !t.ends_with('\n') {
+                t.push('\n');
+            }
+            t.push_str(crate::profile::POINTER);
+            t.push('\n');
+            return Answer::Text(t);
+        };
+        if !self.carded.insert(scope) || is_card {
+            return Answer::Text(text);
+        }
+        match self.project_card() {
+            Ok(Some(card)) => Answer::Text(format!("{}\n{text}", crate::hidden::scrub(&card))),
+            _ => Answer::Text(text),
+        }
     }
 
     /// Serves the code index (`symbol`).
@@ -1290,6 +1587,7 @@ impl Server {
             "read_note" => self.read_note(a),
             "find_by_frontmatter" => self.find_by_frontmatter(a),
             "judge_task" => self.judge_task(a),
+            "track_write" => self.track_write(a),
             "backlinks" | "outlinks" => self.links(a, name == "backlinks"),
             "broken_links" => self.broken_links(a),
             "write_log" => self.write_log(a),

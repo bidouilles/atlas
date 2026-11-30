@@ -17,7 +17,8 @@ fn run(specs: &[(String, PathBuf)], db: &Path, lines: &[Value]) -> Vec<Value> {
     for (n, p) in specs {
         cmd.arg("--vault").arg(format!("{n}={}", p.display()));
     }
-    cmd.arg("--db").arg(db).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The full profile: these round trips pin today's surface.
+    cmd.arg("--db").arg(db).arg("--profile").arg("full").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn atlas");
     {
         let mut stdin = child.stdin.take().unwrap();
@@ -62,7 +63,7 @@ fn round_trip_through_the_binary() {
     assert_eq!(style, atlas::tools::STYLE, "{instr}");
     assert!(guide.contains("recall") && guide.contains("handoff") && guide.contains("atlas://help"), "{instr}");
     let tools = out[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14, "the listed tools; the full tools behind their ops stay callable");
+    assert_eq!(tools.len(), 15, "the listed tools, track_write its own; the full tools stay callable");
     assert!(tools.iter().any(|t| t["name"] == json!("section")) && tools.iter().any(|t| t["name"] == json!("grep")), "the core read verbs");
     assert!(tools.iter().any(|t| t["name"] == json!("symbol")), "the code index answers through symbol");
     // The core verbs are always loaded; every other tool stays deferred,
@@ -269,7 +270,7 @@ fn no_network_code() {
         // The owned SQLite binding (src/db): the C declarations, the one
         // module that calls them, and the wrapper's `Send` and column reads.
         let sqlite = path.parent().is_some_and(|p| p.ends_with("db"));
-        let ffi = platform || sqlite || path.ends_with("scan.rs") || path.ends_with("gemm.rs");
+        let ffi = platform || sqlite || path.parent().is_some_and(|p| p.ends_with("hook_socket")) || path.ends_with("scan.rs") || path.ends_with("gemm.rs");
         // Only the server's code: not the test modules, not comments.
         let body = src.split("\n#[cfg(test)]\nmod ").next().unwrap_or(&src);
         // A test module the other modules' tests reach (the fake gh).
@@ -287,6 +288,19 @@ fn no_network_code() {
             assert_eq!(code.matches("::bind(").count(), 1, "{}", path.display());
             assert!(code.contains("TcpListener::bind((Ipv4Addr::LOCALHOST, port))"), "{}", path.display());
             assert!(!code.contains("connect(") && !code.contains("UdpSocket") && !code.contains("ToSocketAddrs"), "{}", path.display());
+        }
+        // The hook socket (src/hook_socket.rs, with its unix.rs and windows.rs) is
+        // a Unix-domain socket or a named pipe in the user's own folder and
+        // namespace, never a network one: no `std::net` at all. Each transport
+        // owns its `unsafe` (the peer pid, the umask, the pipe calls).
+        let hook_socket = path.ends_with("hook_socket.rs");
+        let hook_transport = path.parent().is_some_and(|p| p.ends_with("hook_socket"));
+        if hook_socket {
+            assert_eq!(code.matches("std::net").count(), 0, "{}", path.display());
+            assert!(code.contains("mod unix;") && code.contains("mod windows;"), "{}", path.display());
+        }
+        if hook_transport && path.ends_with("unix.rs") {
+            assert!(code.contains("std::os::unix::net::{UnixListener, UnixStream}"), "{}", path.display());
         }
         for bad in ["std::net", "TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs", "Command::new", "unsafe "] {
             if (spawns && bad == "Command::new")
@@ -360,23 +374,6 @@ fn a_leading_byte_order_mark_is_ignored() {
     assert!(v.get("error").is_none(), "{v}");
 }
 
-/// The `hook` tool does not say a user is there, so SessionStart asks nothing
-/// and spends nothing, on the route `tools_memory` answers.
-#[test]
-fn the_hook_tool_asks_nothing_at_session_start() {
-    let fx = Fx::new("p-hook-start");
-    let mut s = fx.server();
-    let state = fx.tmp.path().join("mem");
-    s.set_memory(atlas::memory::settings::Settings::from_config(None, &state.join("index.sqlite")).unwrap());
-    let input = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"hook","arguments":{"event":"SessionStart","session_id":"s","source":"startup"}}}
-"#;
-    let mut out = Vec::new();
-    atlas::protocol::serve(&mut s, &input[..], &mut out).unwrap();
-    let out = String::from_utf8(out).unwrap();
-    assert!(out.contains("\"id\":7") && !out.contains("On by default") && !out.contains("Claude Code setting"), "{out}");
-    assert!(!state.join(atlas::claude_settings::OFFER_STATE).exists(), "nothing spent: {out}");
-}
-
 /// The words a source file's `match` arms take, with the given indent, after
 /// `from`. An arm under `#[cfg(feature = "dev")]` is skipped, so this holds with
 /// and without `dev`. Read from the source so that a new arm cannot be missed.
@@ -418,7 +415,8 @@ fn help_lists_every_mode_and_subcommand() {
         assert!(all.contains(f), "--help lacks {f}:\n{text}");
     }
     let subs = main_rs.split("const SUBCOMMANDS: &[&str] =").nth(1).unwrap().split_once('[').unwrap().1.split(']').next().unwrap();
-    let subs: Vec<&str> = subs.split(',').map(|w| w.trim().trim_matches('"')).collect();
+    // A list laid out one word per line ends with a comma.
+    let subs: Vec<&str> = subs.split(',').map(|w| w.trim().trim_matches('"')).filter(|w| !w.is_empty()).collect();
     assert!(subs.contains(&"ideas") && subs.len() > 5, "{subs:?}");
     for w in subs.iter().copied().chain(["digest", "crop", "doctor"]) {
         assert!(text.contains(&format!("  atlas {w} ")) || text.contains(&format!("  atlas {w}\n")), "--help lacks atlas {w}:\n{text}");
@@ -456,7 +454,8 @@ fn tree(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, Option<Vec<u8>
 fn help_touches_nothing() {
     let main_rs = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
     let subs = main_rs.split("const SUBCOMMANDS: &[&str] =").nth(1).unwrap().split_once('[').unwrap().1.split(']').next().unwrap();
-    let subs: Vec<&str> = subs.split(',').map(|w| w.trim().trim_matches('"')).collect();
+    // A list laid out one word per line ends with a comma.
+    let subs: Vec<&str> = subs.split(',').map(|w| w.trim().trim_matches('"')).filter(|w| !w.is_empty()).collect();
     let t = std::env::temp_dir().join(format!("atlas-help-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&t);
     std::fs::create_dir_all(t.join(".claude")).unwrap();

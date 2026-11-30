@@ -49,6 +49,7 @@ fn setup(root: &Path, db: &Path, indexers: Indexers) -> CodeSetup {
             root: root.to_path_buf(),
             build_scripts: false,
             scip: Default::default(),
+            cpp: Default::default(),
             exclude: Vec::new(),
         }],
         debounce_s: Some(0),
@@ -193,7 +194,7 @@ fn the_scanner_alone_gives_definitions_and_ranges() {
     let r = atlas::recall::code_check(&conn, &setup(&root, &db, Indexers::Search).roots).unwrap();
     assert_eq!(
         r.langs,
-        [atlas::recall::LangRecall { lang: "typescript".into(), files: 2, truth: 5, excluded: 0, indexed: 0, scan_only: 5, missing: 0 }]
+        [atlas::recall::LangRecall { lang: "typescript".into(), files: 2, truth: 5, excluded: 0, indexed: 0, lsp: 0, scan_only: 5, missing: 0 }]
     );
 }
 

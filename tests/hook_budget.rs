@@ -434,6 +434,8 @@ fn a_command_hook_past_its_budget_answers_and_exits() {
             .arg("--hook")
             .env("ATLAS_TEST_HOOK_STALL_MS", "5000")
             .env_remove("ATLAS_HOOK_BUDGET_OFF")
+            // Not the developer's own Claude settings: SessionStart points their status line at this binary.
+            .env("CLAUDE_CONFIG_DIR", t.path().join("claude"))
             .current_dir(t.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -476,7 +478,14 @@ fn a_reindex_refused_by_the_lock_stays_owed() {
     write(&notes.join("n.md"), "# N\n");
     drop(atlas::store::Store::open(&s.index_db, atlas::paths::Vaults::new(&[("notes".to_string(), notes.clone())]).unwrap()).unwrap());
     let spec = atlas::config::CodeSpec {
-        roots: vec![atlas::config::CodeRootSpec { name: "app".into(), root: root.clone(), build_scripts: false, scip: Default::default(), exclude: Vec::new() }],
+        roots: vec![atlas::config::CodeRootSpec {
+            name: "app".into(),
+            root: root.clone(),
+            build_scripts: false,
+            scip: Default::default(),
+            cpp: Default::default(),
+            exclude: Vec::new(),
+        }],
         ..Default::default()
     };
     let code = atlas::code::CodeSetup::from_spec(&spec, &s.index_db, false);
@@ -550,6 +559,8 @@ fn a_command_session_start_waits_its_longer_budget() {
         .arg("--hook")
         .env("ATLAS_TEST_HOOK_STALL_MS", "1000")
         .env_remove("ATLAS_HOOK_BUDGET_OFF")
+        // Not the developer's own Claude settings: SessionStart points their status line at this binary.
+        .env("CLAUDE_CONFIG_DIR", t.path().join("claude"))
         .current_dir(t.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

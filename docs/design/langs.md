@@ -477,3 +477,101 @@ then **TypeScript/JavaScript** (native, rich, the `node_modules` prerequisite is
 | 9 | Dart row (`pubspec.yaml` units, scip_dart driver with a `.dart_tool` prerequisite, `Fill::Names`, type parameters dropped by kind) | A private Flutter workspace (five apps and their shared package, 766 `.dart` files; scip_dart 1.6.2 on Dart 3.11.4). Done: scanner recall 96.1% against scip_dart's definitions in the 563 files it covers (types 100%, callables 89.5%, terms 99.6%); the callables it misses are local functions, operators and declarations the formatter wrapped over two lines in generated code. Precision 79.0% overall and 99.97% on public names: the rest are private declarations scip-dart keeps local, which `Fill::Names` adds. Item ends: from the brace matcher (scip_dart writes no enclosing ranges). Against the Dart truth regex: 4,595 of 4,595 definitions, scanner alone and scip_dart with fills (2,236 indexed, 2,359 filled); a full index of nine roots in 97 s, scip_dart taking 11 to 15 s per package |
 
 Each PR updates `wiki/Code-index.md`'s language table and states its language's three numbers.
+
+## 15. Language servers: definitions where no SCIP indexer runs (ANYWHERE-LSP)
+
+Brandon 11-25 (journal:ATLAS-ANYWHERE:0012): "part of anywhere should include using LSPs for code symbol lookup
+and indexing (like we do for Rust but for any language with an LSP)". A language server answers
+`textDocument/documentSymbol` for one file at a time: names, kinds, the selection range of the name and the
+range of the whole item. That is what a SCIP index's definitions hold, without references. PR 1 builds the
+generic driver and proves it on Python (scip-python does not run on Windows, so Python was scan-only there)
+with gopls on Go as the cross-check.
+
+### 15.1 Design
+
+- `src/lsp.rs`: a hand-written JSON-RPC client over stdio (Content-Length frames, ids, one reader thread),
+  `crate::json` only, no new crate. `initialize` sends `rootUri`, the row's initialization options,
+  `hierarchicalDocumentSymbolSupport` and `general.positionEncodings` `["utf-8", "utf-16"]`; server requests
+  are answered (`workspace/configuration` with nulls, the rest with null), notifications dropped. Per file:
+  `didOpen`, `documentSymbol`, `didClose`. Both answer shapes are read (`DocumentSymbol[]` trees and flat
+  `SymbolInformation[]`, whose name column is found on the line). UTF-16 columns become bytes.
+- Rows: each symbol is a definition at its selection range's start, its kind word from `SymbolKind` mapped onto
+  the words SCIP rows print (`generic_kind_word`), its container the parent, its end line the range's end.
+  Variables and constants inside a function, method or constructor are dropped (SCIP rows have no locals).
+  gopls names a method `(*T).M`: the receiver becomes the container. The files the server answered join
+  `covered`, so the scanner fills them as it fills SCIP files; no reference rows (LSP-Q1 a).
+- Where a server is named (LSP-Q4 a): `Lang::lsp`, ordered `LspServer` candidates (python:
+  basedpyright-langserver then pyright-langserver, `--stdio`, Node packages; go: gopls). They are found as
+  drivers are (configured path, `PATH`, the npm global root), share Driver's candidate code, and must answer
+  their version argument. `code.indexers` names them by tool: a path runs it, `false` turns it off ("gopls is
+  off (code.indexers)"), an unknown name is refused naming the known ones.
+- Order per unit (LSP-Q3 a): a prebuilt `index.scip`, the SCIP indexer when found, the server when found, the
+  scanner. A SCIP failure or timeout tries the server before scanning. The unit note reads `basedpyright 1.40.2
+  (lsp)` when the server served it, else `scan only: SCIP-why; LSP-why`; a server that answered no file notes
+  `scan only: SERVER answered no file (MSG)`.
+- Cache (LSP-Q6 a): `<root>.<tool>[.k].lsp` in the code dir per unit and server: format version, server
+  version, a signature of the row's stale files (marker, `pyproject.toml`, `requirements*.txt`, `go.mod`), and
+  per file its path, mtime, size and symbols. A full run asks only new or changed files; a stale-file or server
+  version change empties it. No schema bump. Between full runs `reindex_file` stays scanner-only: no server
+  starts on the edit hook path.
+- `atlas doctor` (LSP-Q8 a): one line per language with files in a configured code root, naming the indexer
+  that wins, or, when SCIP and the servers are all missing, what was looked for and the install hint. No server
+  is started; exit is unchanged.
+
+### 15.2 Bounds (LSP-Q5 a)
+
+One server at a time under the existing `code_lease`; at most 8 requests in flight; below-normal priority;
+the whole unit under `code.timeout_s` (killed with `scan only: SERVER passed the N s timeout`, the files
+answered before the kill kept in the cache and used; a watchdog thread kills a server that stops reading its
+input, so a write to it blocks, 5 s past the timeout); killed 5 s after `exit` if still alive; deferred while a
+foreign `cargo` runs and, when `orchestrate.runq_root` is set, while runq holds a heavy compile ("runq holds a
+heavy compile"). The server thread cap of LSP-Q5 a is not applied: neither pyright nor gopls has such a flag.
+
+### 15.3 Measured
+
+Recall (`cargo xtask langs-bench --driver lsp`, the grep truth of section 11; machine contended, provisional):
+
+| Corpus | Server | Grep truth | Held by LSP rows | Filled by the scanner | Missing | LSP vs SCIP definitions recall (precision) | Item ends equal to SCIP's |
+|---|---|---|---|---|---|---|---|
+| flask@49943b5 | basedpyright 1.40.2 | 1,622 | 1,579 | 43 | 0 | 94.7% (96.7%) of 1,928 | 100% of 1,524 |
+| flask@49943b5 | pyright 1.1.414 | 1,622 | 1,579 | 43 | 0 | 94.7% (96.7%) of 1,928 | 100% of 1,524 |
+| gin@0f09c3a | gopls 0.18.1 | 1,553 | 1,553 | 0 | 0 | 99.5% (99.7%) of 1,987 | 100% of 1,512 |
+
+The bar (the LSP rows hold at least the scanner's share and miss nothing it holds) is met on both. Against
+SCIP, the Python misses the bench samples are constructors: SCIP names `def __init__` after its class, the
+server `__init__`, so the `(path, line, name)` match misses them although both hold the line; gopls's are the
+parameters and locals of a function literal assigned to a package variable (which scip-go stores as package
+symbols) and struct fields of an anonymous type in a test. The gin SCIP baseline is scip-go 0.2.10 (go1.26 toolchain).
+
+Index run time (`atlas --code-index` on a scratch configuration, debug build of atlas, one runq quiet take
+that Brandon's use of the PC contaminated, so provisional; peak working set summed over the server's processes,
+sampled every 150 ms or so; requests are the files asked plus `initialize` and `shutdown`):
+
+| Corpus | Server | Files | Cold s | Warm, one file touched, s | Peak MB | Requests cold / warm |
+|---|---|---|---|---|---|---|
+| flask@49943b5 | basedpyright 1.40.2 | 83 | 4.4 | 2.9 | 154 | 85 / 3 |
+| flask@49943b5 | pyright 1.1.414 | 83 | 2.5 | 2.7 | 135 | 85 / 3 |
+| gin@0f09c3a | gopls 0.18.1 | 98 | 16.2 | 5.4 | 269 | 100 / 3 |
+
+Every cold run is far under the 120 s bar. A warm run is mostly the server's start and its workspace load:
+pyright analyses the project before it answers the one file, gopls loads the packages.
+
+What references would cost (LSP-Q1; `src/lsp/refs_spike.rs`, an ignored measurement; the same quiet take):
+200 sampled types and top-level callables per corpus on a warm server, every file open.
+
+| Corpus | Server | Types and top-level callables | references p50 / p95 ms | Sample total s | Projected all s | callHierarchy (prepare + incomingCalls) p50 / p95 ms | Projected all callables s |
+|---|---|---|---|---|---|---|---|
+| flask@49943b5 | basedpyright 1.40.2 | 588 (519 callables) | 2.1 / 18.3 | 1.5 | 4.3 | 13.4 / 178.5 | 24.7 |
+| gin@0f09c3a | gopls 0.18.1 | 1,092 (917 callables) | 6.3 / 9.6 | 2.4 | 13.1 | 6.6 / 8.4 | 4.9 |
+
+gopls's first references call took 9.1 s (building its cross-package index), basedpyright's 15 ms. References
+for every type and top-level callable would add seconds, not minutes, to a full run on these corpora;
+callHierarchy is cheaper than references on gopls and dearer on basedpyright.
+
+### 15.4 Open (journaled, built on option a, awaiting Brandon)
+
+LSP-Q1 references (journal:ATLAS-ANYWHERE:0014; cost measured in the PR), LSP-Q2 first language
+(journal:ATLAS-ANYWHERE:0015), LSP-Q3 driver order (0016), LSP-Q4 where a server is named (0017), LSP-Q5 bounds
+(0018), LSP-Q6 cache (0019), LSP-Q8 doctor lines (0021). LSP-Q7 C/C++ `.h` and skips (0020) belongs to the C/C++
+PR and is not built here. Next PRs: servers on the TypeScript/JavaScript and C# rows; jdtls on Java; clangd on
+C/C++ (#272); references per LSP-Q1's answer.

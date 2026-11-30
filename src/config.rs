@@ -74,6 +74,23 @@ pub struct SourceSpec {
     pub names_kind: Option<String>,
 }
 
+/// Whether atlas may run scip-clang on a code root's C++
+/// (`code.roots[].cpp.trust`). The compilation database scip-clang reads is
+/// the repository's own file and names the compiler it may run, so this is
+/// off unless the root is trusted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CppTrust {
+    /// The root's C++ is scanned; scip-clang never runs (the default).
+    #[default]
+    Off,
+    /// scip-clang runs on a database whose content was approved (`atlas
+    /// trust cpp`, or the session-start question); after any change to it
+    /// the root is scanned until it is approved again.
+    Ask,
+    /// scip-clang runs on any database the root holds.
+    Always,
+}
+
 /// A code root: a folder whose Rust (through `rust-analyzer scip`) and
 /// WGSL (through [`crate::wgsl`]) are indexed for the `symbol` tool.
 #[derive(Debug, Clone)]
@@ -95,6 +112,8 @@ pub struct CodeRootSpec {
     /// or `false`, other folders following the convention. Paths are
     /// relative to the configuration file.
     pub scip: crate::code::Prebuilt,
+    /// Whether scip-clang may run on its C++ ([`CppTrust`]).
+    pub cpp: CppTrust,
     /// Globs, relative to the root, of folders and files the code index
     /// leaves out ([`crate::code::excluded`]): the walk never enters them,
     /// so no unit of their own is indexed and nothing there is scanned. An
@@ -184,6 +203,14 @@ pub struct ModelsSpec {
     pub curl: Option<PathBuf>,
     /// The files.
     pub files: Vec<ModelFileSpec>,
+}
+
+/// The server profiles (`profiles`, see [`crate::profile`]).
+#[derive(Debug, Clone, Default)]
+pub struct ProfilesSpec {
+    /// Exact `clientInfo.name` to a profile name, checked at load; over the
+    /// shipped entries ([`crate::profile::SHIPPED_BY_CLIENT`]).
+    pub by_client: Vec<(String, String)>,
 }
 
 /// The release check at session start (see `crate::update`).
@@ -525,6 +552,8 @@ pub struct Config {
     pub calibrate: Option<CalibrateSpec>,
     /// Worktree gc (`worktrees`).
     pub worktrees: Option<crate::worktree_gc::WorktreesSpec>,
+    /// The server profiles (`profiles.by_client`).
+    pub profiles: Option<ProfilesSpec>,
     /// The `lean` section, passed through unparsed: each package reads its
     /// own subsection (`handles`, `digests`, `routing`; `setup`, `startup`).
     pub lean: Option<Value>,
@@ -547,7 +576,7 @@ pub struct Config {
 /// The keys of the configuration file's top level that are not about
 /// projects.
 pub const TOP_KEYS: &[&str] =
-    &["db", "vaults", "sources", "ids", "wikilinks", "vault_id_keys", "refresh_limit", "watch", "rescan_interval_s", "bytes_per_token", "code", "semantic", "memory", "recall", "cap", "hooks", "compact", "orchestrate", "models", "update", "lean", "calibrate", "backlog", "pr_events", "project_tracking", "worktrees"];
+    &["db", "vaults", "sources", "ids", "wikilinks", "vault_id_keys", "refresh_limit", "watch", "rescan_interval_s", "bytes_per_token", "code", "semantic", "memory", "recall", "cap", "hooks", "compact", "orchestrate", "models", "update", "lean", "calibrate", "backlog", "pr_events", "project_tracking", "worktrees", "profiles"];
 
 pub(crate) fn absolute(base: &Path, p: &Path) -> PathBuf {
     if p.is_absolute() {
@@ -723,11 +752,26 @@ fn parse_orchestrate(v: &Value, base: &Path) -> Result<crate::orchestrate::Orche
         }
     }
     if let Some(jv) = f.get("judge") {
-        let g = Fields::new("orchestrate.judge", jv, &["enabled", "cells", "classifier", "mode", "log"])?;
+        let g = Fields::new("orchestrate.judge", jv, &["enabled", "cells", "classifier", "mode", "log", "require_brief", "require_header", "speculative", "explore_every"])?;
         o.judge_enabled = g.boolean("enabled")?;
         o.judge_cells = g.string("cells")?.map(PathBuf::from);
         o.judge_mode = named(&g, "mode", crate::taskjudge::JudgeMode::parse, "off, advisory or enforced")?;
         o.judge_log = g.string("log")?.map(PathBuf::from);
+        o.judge_require_brief = g.boolean("require_brief")?;
+        o.judge_require_header = g.boolean("require_header")?;
+        o.judge_explore_every = match g.uint("explore_every")? {
+            Some(n) if n < 2 => return Err(g.bad("explore_every", "a whole number of at least 2 (one explore launch every N routed launches)")),
+            n => n,
+        };
+        if let Some(sv) = g.get("speculative") {
+            let h = Fields::new("orchestrate.judge.speculative", sv, &["enabled", "pick"])?;
+            let pick = match h.string("pick")? {
+                Some(p) => crate::taskjudge::parse_pick(&p)
+                    .ok_or_else(|| Error::InvalidArgument(format!("orchestrate.judge.speculative.pick {p:?}: use model/effort")))?,
+                None => ("fable".to_string(), "high".to_string()),
+            };
+            o.judge_speculative = h.boolean("enabled")?.unwrap_or(false).then_some(pick);
+        }
         if let Some(cv) = g.get("classifier") {
             o.judge_classifier = parse_classifier(cv)?;
         }
@@ -834,6 +878,18 @@ fn code_excludes(f: &Fields<'_>) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// A code root's `cpp` object: `{"trust": "off" | "ask" | "always"}`.
+fn cpp_trust(f: &Fields<'_>, at: &str) -> Result<CppTrust> {
+    let Some(v) = f.get("cpp") else { return Ok(CppTrust::Off) };
+    let c = Fields::new(at, v, &["trust"])?;
+    match c.string("trust")?.as_deref() {
+        None | Some("off") => Ok(CppTrust::Off),
+        Some("ask") => Ok(CppTrust::Ask),
+        Some("always") => Ok(CppTrust::Always),
+        Some(_) => Err(c.bad("trust", "\"off\", \"ask\" or \"always\"")),
+    }
+}
+
 /// Reads a code root's `scip`: `true` or absent (the convention), `false`
 /// (none), a path (the root folder's file), or an object from unit folder
 /// to a path or `false`.
@@ -869,7 +925,9 @@ fn indexers_spec(f: &Fields<'_>, base: &Path) -> Result<Option<Option<IndexerPat
         None | Some(Value::Bool(true)) => Ok(None),
         Some(Value::Bool(false)) => Ok(Some(None)),
         Some(Value::Object(m)) => {
-            let known: Vec<&str> = crate::langs::LANGS.iter().filter_map(|l| l.driver.as_ref().map(|d| d.tool)).collect();
+            // The SCIP indexers, then the language servers.
+            let mut known: Vec<&str> = crate::langs::LANGS.iter().filter_map(|l| l.driver.as_ref().map(|d| d.tool)).collect();
+            known.extend(crate::langs::LANGS.iter().flat_map(|l| l.lsp.iter().map(|s| s.tool)));
             let mut out = Vec::new();
             for (tool, v) in m.iter() {
                 if !known.contains(&tool.as_str()) {
@@ -1007,12 +1065,13 @@ impl Config {
                 ..CodeSpec::default()
             };
             for (i, x) in f.list("roots")?.iter().enumerate() {
-                let r = Fields::new(&format!("{pre}code.roots[{i}]"), x, &["name", "root", "build_scripts", "scip", "exclude"])?;
+                let r = Fields::new(&format!("{pre}code.roots[{i}]"), x, &["name", "root", "build_scripts", "scip", "exclude", "cpp"])?;
                 code.roots.push(CodeRootSpec {
                     name: r.req_string("name")?,
                     root: absolute(base, Path::new(&r.req_string("root")?)),
                     build_scripts: r.boolean("build_scripts")?.unwrap_or(false),
                     scip: prebuilt_spec(&r, &format!("code.roots[{i}].scip"), base)?,
+                    cpp: cpp_trust(&r, &format!("code.roots[{i}].cpp"))?,
                     exclude: code_excludes(&r)?,
                 });
             }
@@ -1118,6 +1177,20 @@ impl Config {
                     }
                 },
             });
+        }
+        if let Some(pv) = top.get("profiles") {
+            let f = Fields::new(&format!("{pre}profiles"), pv, &["by_client"])?;
+            let mut by_client = Vec::new();
+            if let Some(m) = f.get("by_client") {
+                let m = m.as_object().ok_or_else(|| f.bad("by_client", "an object of client name to profile name"))?;
+                for (client, p) in m.iter() {
+                    let name = p.as_str().ok_or_else(|| f.bad("by_client", "profile names as strings"))?;
+                    crate::profile::Profile::parse(name)
+                        .map_err(|e| Error::InvalidArgument(format!("{pre}profiles.by_client.{client}: {e}")))?;
+                    by_client.push((client.clone(), name.to_string()));
+                }
+            }
+            c.profiles = Some(ProfilesSpec { by_client });
         }
         if let Some(cv) = top.get("calibrate") {
             let f = Fields::new("calibrate", cv, &["auto", "skip", "handoff"])?;
@@ -1487,6 +1560,17 @@ mod tests {
         assert!(scip("3").unwrap_err().to_string().contains("code.roots[0].scip must be"));
         let none = Config::parse(r#"{"code": {"roots": [{"name": "a", "root": "r"}]}}"#, Path::new("b")).unwrap();
         assert_eq!(none.code.unwrap().roots[0].scip, Prebuilt::Convention);
+    }
+
+    #[test]
+    fn an_unknown_server_name_is_refused() {
+        let code = |v: &str| Config::parse(&format!(r#"{{"code": {{"indexers": {v}}}}}"#), Path::new("b")).map(|c| c.code.unwrap().indexers);
+        assert_eq!(
+            code(r#"{"pyright-langserver": "PATH", "gopls": false}"#).unwrap(),
+            Some(Some(vec![("pyright-langserver".to_string(), Some(Path::new("b").join("PATH"))), ("gopls".to_string(), None)]))
+        );
+        let e = code(r#"{"pyright": "x"}"#).unwrap_err().to_string();
+        assert!(e.contains("unknown indexer \"pyright\"") && e.contains("gopls, basedpyright-langserver, pyright-langserver"), "{e}");
     }
 
     #[test]
